@@ -7,14 +7,38 @@ your Mac). By default you hear a short **summary**; one shortcut switches to the
 
 ## Install
 
+**From the installer (easiest, and what to share):** open `ClaudeCodeVoice-<version>.pkg`
+and click through. It needs an Apple Silicon Mac on macOS 14+, Claude Code installed and
+signed in, and an internet connection (setup downloads about 450 MB and takes a few
+minutes). The menu bar app goes in `/Applications`; everything else is per user.
+
+The package isn't signed with an Apple Developer ID, so macOS blocks it the first time:
+open it, click **Done**, then go to **System Settings → Privacy & Security**, scroll to
+the message about ClaudeCodeVoice and click **Open Anyway**.
+
+**From source:** `./install.sh` (needs the Xcode Command Line Tools to build the app).
+Re-run it after pulling changes; it's idempotent.
+
+Either way, setup:
+- downloads a pinned, checksum-verified Python 3.12 and the Kokoro voice model into `~/.claude/tts`
+- adds the Stop hook to `~/.claude/settings.json` (other hooks kept; backup in `settings.json.bak-voice`)
+- installs the `tts` and `shh` commands in `~/.local/bin`
+- installs **Voice Controls.app** and opens it at login
+
+Setup log for the installer: `~/Library/Logs/ClaudeCodeVoice-install.log`.
+
+**Uninstall:** `./uninstall.sh` (or `"/Library/Application Support/ClaudeCodeVoice/uninstall.sh"`
+after a .pkg install). Add `--keep-data` to keep the model and settings.
+
+## Build the installer
+
 ```sh
-./install.sh
+installer/build-pkg.sh        # -> dist/ClaudeCodeVoice-<VERSION>.pkg (about 100 KB)
 ```
 
-Re-run it after pulling changes; it's idempotent. It downloads the Kokoro model once
-(~340 MB) into `~/.claude/tts`, links the hook and the `tts` command to this repo, adds
-the Stop hook to `~/.claude/settings.json`, and builds **Voice Controls.app** (menu bar)
-into `~/Applications`, set to open at login.
+Bump `VERSION` first. To sign and avoid the Gatekeeper step, set
+`SIGN_APP="Developer ID Application: …"` and `SIGN_PKG="Developer ID Installer: …"`, then
+notarize the .pkg with `xcrun notarytool submit … --wait` and `xcrun stapler staple`.
 
 ## Use
 
@@ -65,4 +89,6 @@ Typical time to first audio on an M4 Pro: full reply ~2 s, summary ~4 s, podcast
 - `engine/speak.py`, `engine/common.py`: Kokoro playback and shared settings
 - `prompts/summary.md`, `prompts/podcast.md`
 - `app/main.swift`, `app/build.sh`: the menu bar app (Carbon hotkeys, no Accessibility permission)
+- `install.sh`, `uninstall.sh`, `requirements.lock` (pinned voice engine packages)
+- `installer/`: .pkg build script, pre/post-install scripts, installer pages
 - Runtime (not in git): `~/.claude/tts/` (config, model, venv, `last/`, `worker.log`, `hotkeys.json`)

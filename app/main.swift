@@ -7,11 +7,10 @@ import SwiftUI
 
 let home = FileManager.default.homeDirectoryForCurrentUser
 let ttsDir = home.appendingPathComponent(".claude/tts")
-let python = ttsDir.appendingPathComponent("venv/bin/python")
 let ttsScript = home.appendingPathComponent(".local/bin/tts")
 let hotkeysFile = ttsDir.appendingPathComponent("hotkeys.json")
 let confFile = ttsDir.appendingPathComponent("config")
-let agentLabel = "local.voicecontrols"
+let agentLabel = "io.github.patrickrb.voicecontrols"
 let agentURL = home.appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
 
 let voices: [(String, String)] = [
@@ -371,8 +370,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func runTTS(_ args: [String], then: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
-            p.executableURL = python
-            p.arguments = [ttsScript.path] + args
+            p.executableURL = ttsScript  // ~/.local/bin/tts: a wrapper that runs the bundled Python
+            p.arguments = args
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             try? p.run()

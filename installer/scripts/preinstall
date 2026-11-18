@@ -1,0 +1,4 @@
+#!/bin/sh
+# Quit the menu bar app so its files can be replaced.
+pkill -x VoiceControls 2>/dev/null || true
+exit 0

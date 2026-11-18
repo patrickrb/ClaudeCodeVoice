@@ -19,14 +19,35 @@ import tempfile
 import threading
 from pathlib import Path
 
+import espeakng_loader
 import soundfile as sf
 from kokoro_onnx import Kokoro
+from kokoro_onnx.config import EspeakConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import MODEL, PLAYER, VOICES_BIN, lang_for, read_config, speed  # noqa: E402
+from common import MODEL, PLAYER, RUNTIME, VOICES_BIN, lang_for, read_config, speed  # noqa: E402
+
+
+def espeak_config() -> EspeakConfig:
+    """Point espeak-ng at its data through a short link.
+
+    espeak-ng silently ignores a data path longer than ~160 characters and falls back
+    to a path baked in at build time, which fails. The link keeps the path short
+    however deep the venv is.
+    """
+    real = Path(espeakng_loader.get_data_path())
+    link = RUNTIME / "espeak-ng-data"
+    try:
+        if not link.exists() or link.resolve() != real.resolve():
+            link.unlink(missing_ok=True)
+            link.symlink_to(real)
+        return EspeakConfig(data_path=str(link))
+    except OSError:
+        return EspeakConfig(data_path=str(real))
+
 
 default_voice = sys.argv[1] if len(sys.argv) > 1 else read_config()["VOICE"]
-kokoro = Kokoro(str(MODEL), str(VOICES_BIN))
+kokoro = Kokoro(str(MODEL), str(VOICES_BIN), espeak_config=espeak_config())
 tmp = Path(tempfile.mkdtemp(prefix="cc-voice-"))
 clips: "queue.Queue[Path | None]" = queue.Queue(maxsize=3)
 

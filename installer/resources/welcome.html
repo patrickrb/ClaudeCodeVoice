@@ -1,0 +1,18 @@
+<!doctype html><html><head><meta charset="utf-8"><style>body{font:13px -apple-system,sans-serif;line-height:1.45;margin:0 4px}h2{font-size:15px;margin:0 0 8px}h3{font-size:13px;margin:14px 0 4px}ul{padding-left:18px;margin:4px 0}li{margin:2px 0}table{border-collapse:collapse;margin-top:4px}td{padding:2px 12px 2px 0;vertical-align:top}kbd{font:12px ui-monospace,monospace}code{font:12px ui-monospace,monospace}</style></head><body>
+<h2>Hear Claude Code instead of reading it</h2>
+<p>When Claude Code finishes a reply, you hear a short spoken summary in a natural voice. One shortcut reads the whole reply; another turns it into a two-voice podcast that explains it.</p>
+<h3>You need</h3>
+<ul>
+<li>An Apple Silicon Mac with macOS 14 or later</li>
+<li>Claude Code installed and signed in</li>
+<li>An internet connection: setup downloads about 450 MB (the voice model and its engine) and takes a few minutes</li>
+</ul>
+<h3>What it changes</h3>
+<ul>
+<li>Adds a reply hook to <code>~/.claude/settings.json</code> (your other settings are kept; a backup is saved next to it)</li>
+<li>Installs <b>Voice Controls</b>, a menu bar app that opens at login, and the <code>tts</code> command</li>
+<li>Keeps the voice engine and its settings in <code>~/.claude/tts</code></li>
+</ul>
+<h3>Privacy</h3>
+<p>The voice runs entirely on your Mac. Summaries and podcast scripts are written by Claude through your own Claude Code login (they count toward your usage), so replies go nowhere they haven't already been.</p>
+</body></html>

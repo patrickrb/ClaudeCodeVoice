@@ -36,6 +36,7 @@ DEFAULTS = {
     "SUMMARY_MODEL": "haiku",
     "PODCAST_MODEL": "sonnet",
     "ENGINE": "kokoro",         # kokoro | say
+    "CLAUDE_BIN": "",           # set by install.sh; found on PATH otherwise
     "SAY_VOICE": "Samantha",
 }
 

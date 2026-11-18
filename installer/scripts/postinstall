@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs as root after the files are in place. Sets Claude Code Voice up for the
+# logged-in user by running install.sh as that user (their files stay theirs).
+SUPPORT="/Library/Application Support/ClaudeCodeVoice"
+APP="/Applications/Voice Controls.app"
+
+U="$(stat -f%Su /dev/console)"
+if [ -z "$U" ] || [ "$U" = root ] || [ "$U" = loginwindow ]; then
+  echo "No user is logged in. Each user can finish setup with: \"$SUPPORT/install.sh\" --app \"$APP\""
+  exit 0
+fi
+UID_="$(id -u "$U")"
+H="$(dscl . -read "/Users/$U" NFSHomeDirectory | awk '{print $2}')"
+LOG="$H/Library/Logs/ClaudeCodeVoice-install.log"
+sudo -u "$U" mkdir -p "$H/Library/Logs"
+sudo -u "$U" touch "$LOG"
+
+if ! sudo -u "$U" -H env HOME="$H" /bin/sh "$SUPPORT/install.sh" --app "$APP" --no-open >>"$LOG" 2>&1; then
+  echo "Claude Code Voice setup failed. Details: $LOG"
+  tail -20 "$LOG"
+  exit 1
+fi
+launchctl asuser "$UID_" sudo -u "$U" open "$APP" || true
+exit 0
