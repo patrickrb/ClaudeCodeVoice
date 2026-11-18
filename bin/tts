@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Control Claude's spoken replies.
+
+  tts summary | full | podcast   play the last reply as a summary, in full, or as a two-voice podcast
+                                 (stops anything playing or still being prepared first)
+  tts replay                     play the last reply again in the mode last used
+  tts stop                       stop (alias: shh)
+  tts skip                       skip to the next line
+  tts pause                      pause / resume
+  tts mode summary|full|off      what plays automatically when a reply arrives
+  tts mute | unmute              same as mode off / back to the previous mode
+  tts faster | slower | pace N   reading pace (0.5-2.0)
+  tts voice NAME                 narrator voice      (tts voices lists them)
+  tts host NAME | expert NAME    podcast voices
+  tts status
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
+from common import (  # noqa: E402
+    LAST, LOG, MODEL, PAUSED, PHASE, PLAYER, PROMPTS, SPEAK, SPEAKING, VENV_PY, VOICES,
+    alive, read_config, write_config,
+)
+
+CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
+
+
+# ---------------------------------------------------------------- playback control
+
+def stop() -> None:
+    """Stop playback and any summary or podcast still being generated."""
+    if (pid := alive(SPEAKING)) is not None:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if (p := alive(PLAYER)) is not None:
+        for sig in (signal.SIGCONT, signal.SIGTERM):
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+    subprocess.run(["pkill", "-x", "say"], capture_output=True)
+    for f in (PAUSED, PHASE, SPEAKING):
+        f.unlink(missing_ok=True)
+
+
+def launch(mode: str) -> None:
+    """Stop whatever is playing, then play the last reply in `mode` in the background."""
+    stop()
+    if not (LAST / "reply.txt").exists():
+        print("no reply yet")
+        return
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as log:
+        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_run", mode],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    SPEAKING.write_text(str(p.pid))
+
+
+# ---------------------------------------------------------------- the worker
+
+class Speaker:
+    """Feeds lines to speak.py (Kokoro) or macOS `say`."""
+
+    def __init__(self, cfg: dict[str, str]) -> None:
+        self.cfg = cfg
+        self.kokoro = cfg["ENGINE"] == "kokoro" and MODEL.exists() and VENV_PY.exists()
+        if self.kokoro:
+            self.proc = subprocess.Popen([str(VENV_PY), str(SPEAK), cfg["VOICE"]], stdin=subprocess.PIPE, text=True)
+        else:
+            rate = str(int(175 * float(cfg["SPEED"])))
+            self.proc = subprocess.Popen(["say", "-v", cfg["SAY_VOICE"], "-r", rate], stdin=subprocess.PIPE, text=True)
+
+    def say(self, text: str, voice: str | None = None) -> None:
+        if not text.strip():
+            return
+        line = json.dumps({"voice": voice or self.cfg["VOICE"], "text": text}) if self.kokoro else text
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            sys.exit(0)
+
+    def finish(self) -> None:
+        try:
+            self.proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        self.proc.wait()
+
+
+def claude(model: str, system: str, stream: bool = False) -> list[str]:
+    """Headless Claude with hooks, tools, MCP and session saving off (no Stop-hook loop)."""
+    cmd = [CLAUDE, "-p", "--model", model, "--no-session-persistence", "--strict-mcp-config",
+           "--setting-sources", "", "--disable-slash-commands", "--tools", "",
+           "--settings", json.dumps({"disableAllHooks": True, "disableClaudeAiConnectors": True}),
+           "--system-prompt", system]
+    if stream:
+        cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    return cmd
+
+
+def material() -> str:
+    prompt = (LAST / "prompt.txt").read_text() if (LAST / "prompt.txt").exists() else ""
+    reply = (LAST / "reply.md").read_text()
+    return (f"What the user asked:\n{prompt.strip() or '(not available)'}\n\n"
+            f"The assistant's reply:\n{reply.strip()}\n")
+
+
+def env() -> dict[str, str]:
+    return {**os.environ, "CLAUDE_VOICE_CHILD": "1"}
+
+
+def stream_text(model: str, system: str) -> Iterator[str]:
+    """Text deltas from headless Claude as it writes. Raises RuntimeError if the call fails."""
+    proc = subprocess.Popen(claude(model, system, stream=True), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env())
+    proc.stdin.write(material())
+    proc.stdin.close()
+    streamed = False
+    for raw in proc.stdout:
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if event.get("type") == "stream_event":
+            delta = event.get("event", {}).get("delta", {})
+            if delta.get("type") == "text_delta":
+                streamed = True
+                yield delta.get("text", "")
+        elif event.get("type") == "result":
+            if event.get("is_error"):
+                raise RuntimeError(str(event.get("result", "")))
+            if not streamed:
+                yield str(event.get("result", ""))
+    if proc.wait() != 0:
+        raise RuntimeError(f"claude exited {proc.returncode}")
+
+
+def cache_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def summary_sentences(cfg: dict[str, str]) -> Iterator[str]:
+    """The summary a sentence at a time, streamed as Claude writes it (cached afterwards)."""
+    cache = LAST / "summary.txt"
+    if cache.exists():
+        yield cache.read_text()
+        return
+    buf, said = "", []
+    for delta in stream_text(cfg["SUMMARY_MODEL"], (PROMPTS / "summary.md").read_text()):
+        buf += re.sub(r"[*_#`]", "", delta)
+        *done, buf = SENTENCE_END.split(buf)
+        for sentence in done:
+            if sentence.strip():
+                said.append(sentence.strip())
+                yield sentence.strip()
+    if buf.strip():
+        said.append(buf.strip())
+        yield buf.strip()
+    if said:
+        cache_write(cache, " ".join(said))
+
+
+TURN = re.compile(r"^\W*(HOST|EXPERT)\W*:\s*(.*)$", re.I)
+
+
+def podcast_lines(cfg: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """(role, text) turns: from the cache, or streamed from Claude as it writes them."""
+    cache = LAST / "podcast.jsonl"
+    if cache.exists():
+        for raw in cache.read_text().splitlines():
+            item = json.loads(raw)
+            yield item["role"], item["text"]
+        return
+    system = (PROMPTS / "podcast.md").read_text().replace("{words}", cfg["PODCAST_WORDS"])
+    turns: list[dict[str, str]] = []
+    role, buf = "HOST", ""
+
+    def turn(line: str) -> Iterator[tuple[str, str]]:
+        nonlocal role
+        line = re.sub(r"[*_#`]", "", line).strip()
+        if not line:
+            return
+        if m := TURN.match(line):
+            role, line = m.group(1).upper(), m.group(2).strip()
+        if line:
+            turns.append({"role": role, "text": line})
+            yield role, line
+
+    for delta in stream_text(cfg["PODCAST_MODEL"], system):
+        buf += delta
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            yield from turn(line)
+    yield from turn(buf)
+    if turns:
+        cache_write(cache, "".join(json.dumps(t) + "\n" for t in turns))
+
+
+def run(mode: str) -> None:
+    cfg = read_config()
+    (LAST / "mode").write_text(mode)
+    speaker = Speaker(cfg)
+    try:
+        if mode == "summary":
+            PHASE.write_text("Summarizing…")
+            said = False
+            try:
+                for sentence in summary_sentences(cfg):
+                    PHASE.unlink(missing_ok=True)
+                    speaker.say(sentence)
+                    said = True
+            except RuntimeError as exc:
+                print(f"summary failed: {exc}", file=sys.stderr)
+            if not said:
+                speaker.say("I couldn't summarize that one, so here's the full reply.")
+                mode = "full"
+        if mode == "full":
+            for line in (LAST / "reply.txt").read_text().splitlines():
+                speaker.say(line)
+        elif mode == "podcast":
+            PHASE.write_text("Writing podcast…")
+            voices = {"HOST": cfg["PODCAST_HOST"], "EXPERT": cfg["PODCAST_EXPERT"]}
+            try:
+                for role, text in podcast_lines(cfg):
+                    PHASE.unlink(missing_ok=True)
+                    speaker.say(text, voices.get(role, cfg["VOICE"]))
+            except RuntimeError as exc:
+                print(f"podcast failed: {exc}", file=sys.stderr)
+                speaker.say("Sorry, I couldn't put the podcast together. The details are in the voice log.")
+    finally:
+        PHASE.unlink(missing_ok=True)
+        speaker.finish()
+
+
+# ---------------------------------------------------------------- commands
+
+def words(path: Path) -> int:
+    try:
+        return len(path.read_text().split())
+    except OSError:
+        return 0
+
+
+def set_pace(value: float) -> None:
+    value = round(min(2.0, max(0.5, value)), 2)
+    write_config("SPEED", f"{value:g}")
+    print(f"pace {value:g}" + ("  (applies from the next line)" if alive(SPEAKING) else ""))
+
+
+def sample(voice: str, text: str) -> None:
+    stop()
+    proc = subprocess.Popen([str(VENV_PY), str(SPEAK), voice], stdin=subprocess.PIPE, text=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    SPEAKING.write_text(str(proc.pid))
+    proc.stdin.write(json.dumps({"voice": voice, "text": text}) + "\n")
+    proc.stdin.close()
+
+
+def main(argv: list[str]) -> int:
+    cmd, args = (argv[0] if argv else "status"), argv[1:]
+    cfg = read_config()
+    if cmd == "_run":
+        run(args[0])
+    elif cmd == "auto":  # the Stop hook
+        mode = cfg["AUTO"]
+        if mode == "off":
+            return 0
+        if mode == "summary" and words(LAST / "reply.txt") < int(cfg["SUMMARY_MIN_WORDS"]):
+            mode = "full"
+        launch(mode)
+    elif cmd in ("summary", "full", "podcast"):
+        launch(cmd)
+    elif cmd in ("replay", "again", "r"):
+        last = (LAST / "mode").read_text().strip() if (LAST / "mode").exists() else cfg["AUTO"]
+        launch(last if last in ("summary", "full", "podcast") else "full")
+    elif cmd in ("stop", "shh", "s"):
+        stop()
+    elif cmd in ("skip", "next", "n"):
+        if (p := alive(PLAYER)) is None:
+            print("nothing playing")
+            return 0
+        os.kill(p, signal.SIGCONT)
+        PAUSED.unlink(missing_ok=True)
+        os.kill(p, signal.SIGTERM)
+    elif cmd in ("pause", "resume", "p"):
+        if (p := alive(PLAYER)) is None:
+            print("nothing playing")
+            return 0
+        if PAUSED.exists() or cmd == "resume":
+            os.kill(p, signal.SIGCONT)
+            PAUSED.unlink(missing_ok=True)
+            print("resumed")
+        else:
+            os.kill(p, signal.SIGSTOP)
+            PAUSED.touch()
+            print("paused")
+    elif cmd == "mode":
+        if not args or args[0] not in ("summary", "full", "off"):
+            print(f"mode {cfg['AUTO']}  (tts mode summary|full|off)")
+            return 0 if not args else 1
+        write_config("AUTO", args[0])
+        print(f"mode {args[0]}")
+    elif cmd == "mute":
+        if cfg["AUTO"] != "off":
+            write_config("AUTO_BEFORE_MUTE", cfg["AUTO"])
+        write_config("AUTO", "off")
+        stop()
+        print("muted")
+    elif cmd == "unmute":
+        write_config("AUTO", cfg["AUTO_BEFORE_MUTE"] if cfg["AUTO_BEFORE_MUTE"] != "off" else "summary")
+        print(f"unmuted (mode {read_config()['AUTO']})")
+    elif cmd == "toggle":
+        return main(["unmute" if cfg["AUTO"] == "off" else "mute"])
+    elif cmd in ("faster", "+", "up"):
+        set_pace(float(cfg["SPEED"]) + 0.1)
+    elif cmd in ("slower", "-", "down"):
+        set_pace(float(cfg["SPEED"]) - 0.1)
+    elif cmd == "pace":
+        if not args:
+            print(f"pace {cfg['SPEED']}")
+        else:
+            set_pace(float(args[0]))
+    elif cmd == "voices":
+        for v, d in VOICES.items():
+            marks = [m for m, k in (("narrator", "VOICE"), ("host", "PODCAST_HOST"), ("expert", "PODCAST_EXPERT")) if cfg[k] == v]
+            print(f"  {v:<11} {d:<24} {', '.join(marks)}")
+    elif cmd in ("voice", "host", "expert"):
+        key = {"voice": "VOICE", "host": "PODCAST_HOST", "expert": "PODCAST_EXPERT"}[cmd]
+        if not args:
+            print(cfg[key])
+            return 0
+        if args[0] not in VOICES:
+            print(f"unknown voice {args[0]}; try: tts voices")
+            return 1
+        write_config(key, args[0])
+        role = {"voice": "I'll read your replies", "host": "I'll host the podcast", "expert": "I'll be the podcast expert"}[cmd]
+        sample(args[0], f"This is {args[0].split('_')[1].capitalize()}. {role} from now on.")
+    elif cmd == "status":
+        state = (PHASE.read_text() if PHASE.exists() else
+                 "paused" if PAUSED.exists() and alive(PLAYER) else
+                 "speaking" if alive(SPEAKING) else "idle")
+        print(f"{state} · when a reply arrives: {cfg['AUTO']} · voice {cfg['VOICE']} · pace {cfg['SPEED']}"
+              f" · podcast {cfg['PODCAST_HOST']} + {cfg['PODCAST_EXPERT']}")
+    else:
+        print(__doc__.strip())
+        return 0 if cmd in ("help", "-h", "--help") else 1
+    return 0
+
+
+if __name__ == "__main__":
+    if Path(sys.argv[0]).name == "shh":
+        sys.exit(main(["stop"]))
+    sys.exit(main(sys.argv[1:]))
